@@ -3,11 +3,17 @@
 from __future__ import annotations
 
 import argparse
+import base64
+import hashlib
 import importlib.util
+import io
 import json
+import math
 import os
+import re
 import socket
 import threading
+import uuid
 import webbrowser
 from dataclasses import asdict
 from functools import lru_cache, partial
@@ -20,11 +26,21 @@ from urllib.parse import unquote, urlparse
 from .config import BaseStationConfig, config_from_mapping, load_config
 from .pipeline import generate
 from .profiles import CITY_PROFILES
+from .replay import (
+    DEFAULT_TEST_SEEDS,
+    ExperimentRegistry,
+    extract_radio_volume_3d,
+    load_local_paths_config,
+    reconstruct_city_trajectories,
+)
 from .runtime import RadioMapLookup
+from .schema import load_scene
 
 PROJECT_ROOT = Path(__file__).resolve().parents[2]
 WEB_ROOT = Path(__file__).resolve().parent / "web"
-MAX_REQUEST_BYTES = 1_000_000
+MAX_REQUEST_BYTES = 25_000_000
+_EXTERNAL_RUNS: dict[str, Path] = {}
+_REGISTRY_LOCK = threading.Lock()
 DOWNLOAD_FILES = {
     "scene.json",
     "base_station_manifest.json",
@@ -226,25 +242,56 @@ def generate_visualizer_run(
     return response
 
 
-def _radio_layer(run_dir: Path) -> dict[str, Any]:
-    """Return one compact, browser-ready horizontal slice from a radio volume."""
+def _radio_layer(
+    run_dir: Path,
+    *,
+    preferred_height_m: float | None = None,
+    interf_load_rho: float = 0.50,
+) -> dict[str, Any]:
+    """Return one compact, browser-ready horizontal slice plus 3D multi-layer SINR volume."""
     import numpy as np
+
+    radio_manifest = json.loads((run_dir / "radio_manifest.json").read_text(encoding="utf-8"))
+    radio_config = radio_manifest["metadata"]["config"]
 
     with np.load(run_dir / "radio_volume.npz", allow_pickle=False) as volume:
         x_m = np.asarray(volume["x_m"], dtype=float)
         y_m = np.asarray(volume["y_m"], dtype=float)
         z_m = np.asarray(volume["z_m"], dtype=float)
-        power_key = "rss_dbm" if "rss_dbm" in volume.files else "rsrp_dbm"
-        rss = np.asarray(volume[power_key], dtype=float)
-        sinr = np.asarray(volume["sinr_db"], dtype=float)
         transmitter_ids = [str(value) for value in volume["base_station_ids"].tolist()]
-    z_index = 0
-    rss_slice = rss[:, z_index, :, :]
-    serving_indices = np.argmax(rss_slice, axis=0)
-    best_rss = np.take_along_axis(rss_slice, serving_indices[None, :, :], axis=0)[0]
-    serving_sinr = np.take_along_axis(
-        sinr[:, z_index, :, :], serving_indices[None, :, :], axis=0
-    )[0]
+        z_index = (
+            int(np.argmin(np.abs(z_m - float(preferred_height_m))))
+            if preferred_height_m is not None and len(z_m) > 0
+            else 0
+        )
+        if "rss_dbm" in volume.files or "rsrp_dbm" in volume.files:
+            power_key = "rss_dbm" if "rss_dbm" in volume.files else "rsrp_dbm"
+            rss_slice = np.asarray(volume[power_key][:, z_index, :, :], dtype=float)
+            serving_indices = np.argmax(rss_slice, axis=0)
+            best_rss = np.take_along_axis(rss_slice, serving_indices[None, :, :], axis=0)[0]
+            serving_sinr = np.take_along_axis(
+                np.asarray(volume["sinr_db"][:, z_index, :, :], dtype=float),
+                serving_indices[None, :, :],
+                axis=0,
+            )[0]
+        else:
+            pg_slice = np.asarray(volume["path_gain_linear"][:, z_index, :, :], dtype=float)
+            tx_powers = radio_manifest.get("metadata", {}).get("transmitter_power_dbm")
+            tx_dbm = (
+                np.asarray(tx_powers, dtype=float)[:, None, None]
+                if tx_powers is not None
+                else float(radio_config.get("tx_power_dbm", 49.0))
+            )
+            rx_w = np.maximum(pg_slice * (10.0 ** ((tx_dbm - 30.0) / 10.0)), np.finfo(float).tiny)
+            serving_indices = np.argmax(rx_w, axis=0)
+            sig_w = np.take_along_axis(rx_w, serving_indices[None, :, :], axis=0)[0]
+            best_rss = 10.0 * np.log10(np.maximum(sig_w * 1e3, np.finfo(float).tiny))
+            bw_hz = float(radio_config.get("bandwidth_hz", 100e6))
+            temp_k = float(radio_config.get("temperature_k", 290.0))
+            nf_db = float(radio_config.get("noise_figure_db", 9.0))
+            noise_w = 1.380649e-23 * temp_k * bw_hz * (10.0 ** (nf_db / 10.0))
+            interf_w = np.maximum(0.0, np.sum(rx_w, axis=0) - sig_w)
+            serving_sinr = 10.0 * np.log10(np.maximum(sig_w / np.maximum(noise_w + interf_w, np.finfo(float).tiny), np.finfo(float).tiny))
     serving_ids = np.asarray(transmitter_ids, dtype=object)[serving_indices]
 
     detection_threshold_dbm = -125.0
@@ -263,8 +310,9 @@ def _radio_layer(run_dir: Path) -> dict[str, Any]:
             "maximum": float(np.max(finite)),
         }
 
-    radio_manifest = json.loads((run_dir / "radio_manifest.json").read_text(encoding="utf-8"))
-    radio_config = radio_manifest["metadata"]["config"]
+    def clean_list(values: np.ndarray) -> list[float | None]:
+        return [float(v) if math.isfinite(float(v)) else None for v in values.ravel()]
+
     quality = next(
         (
             name
@@ -276,22 +324,28 @@ def _radio_layer(run_dir: Path) -> dict[str, Any]:
         ),
         "custom",
     )
+    cell_size = float(radio_config.get("cell_size_m", 0.0))
+    if cell_size <= 0.0 and len(x_m) > 1:
+        cell_size = float(abs(x_m[1] - x_m[0]))
+    clean_rss = clean_list(best_rss)
+    clean_sinr = clean_list(serving_sinr)
     return {
         "status": "complete",
         "backend": "sionna-rt-2.x",
         "height_m": float(z_m[z_index]),
+        "available_heights_m": [float(v) for v in z_m.tolist()],
         "frequency_hz": float(radio_config["frequency_hz"]),
         "bandwidth_hz": float(radio_config["bandwidth_hz"]),
-        "cell_size_m": float(radio_config.get("cell_size_m", 0.0)),
+        "cell_size_m": cell_size,
         "quality": quality,
         "power_metric": "wideband_rss_dbm",
         "sinr_model": "full-buffer-reuse-1-all-sectors",
         "detection_threshold_dbm": detection_threshold_dbm,
         "x_m": x_m.tolist(),
         "y_m": y_m.tolist(),
-        "best_rss_dbm": best_rss.ravel().tolist(),
-        "best_rsrp_dbm": best_rss.ravel().tolist(),
-        "serving_sinr_db": serving_sinr.ravel().tolist(),
+        "best_rss_dbm": clean_rss,
+        "best_rsrp_dbm": clean_rss,
+        "serving_sinr_db": clean_sinr,
         "serving_cell": np.where(valid_mask, serving_ids, None).ravel().tolist(),
         "valid_mask": valid_mask.ravel().tolist(),
         "coverage": {
@@ -304,10 +358,24 @@ def _radio_layer(run_dir: Path) -> dict[str, Any]:
             "rsrp": summary(best_rss),
             "sinr": summary(serving_sinr),
         },
+        "volume_3d": extract_radio_volume_3d(run_dir, interf_load_rho=interf_load_rho),
     }
 
 
+def _register_external_run(run_dir: Path) -> str:
+    resolved = run_dir.resolve()
+    digest = hashlib.sha1(str(resolved).encode("utf-8")).hexdigest()[:12]
+    run_id = f"ext-{resolved.name}-{digest}"
+    with _REGISTRY_LOCK:
+        _EXTERNAL_RUNS[run_id] = resolved
+    return run_id
+
+
 def _run_dir(output_root: Path, run_id: str) -> Path:
+    with _REGISTRY_LOCK:
+        ext = _EXTERNAL_RUNS.get(run_id)
+    if ext is not None and ext.is_dir():
+        return ext
     if Path(run_id).name != run_id:
         raise ValueError("Invalid run ID.")
     run_dir = output_root / run_id
@@ -316,9 +384,319 @@ def _run_dir(output_root: Path, run_id: str) -> Path:
     return run_dir
 
 
-@lru_cache(maxsize=2)
+@lru_cache(maxsize=8)
 def _load_radio_lookup(run_dir: str) -> RadioMapLookup:
     return RadioMapLookup.load(run_dir)
+
+
+def _bundle_response(run_dir: Path, *, cruise_height_m: float = 65.0) -> dict[str, Any]:
+    run_id = _register_external_run(run_dir)
+    scene = json.loads((run_dir / "scene.json").read_text(encoding="utf-8"))
+    stations = json.loads((run_dir / "base_station_manifest.json").read_text(encoding="utf-8"))
+    downloads = {
+        name: f"/api/runs/{run_id}/{name}"
+        for name in sorted(DOWNLOAD_FILES)
+        if (run_dir / name).is_file()
+    }
+    radio = (
+        _radio_layer(run_dir, preferred_height_m=cruise_height_m)
+        if (run_dir / "radio_volume.npz").is_file()
+        else None
+    )
+    return {
+        "status": "complete",
+        "run_id": run_id,
+        "reused": True,
+        "scene": scene,
+        "base_station_manifest": stations,
+        "downloads": downloads,
+        "radio": radio,
+    }
+
+
+def list_visualizer_experiments(project_root: Path, output_root: Path) -> dict[str, Any]:
+    registry = ExperimentRegistry(project_root, output_root)
+    return registry.refresh()
+
+
+def load_visualizer_experiment(
+    payload: dict[str, Any],
+    project_root: Path,
+    output_root: Path,
+) -> dict[str, Any]:
+    if not isinstance(payload, dict):
+        raise TypeError("Request must be a JSON object.")
+    registry = ExperimentRegistry(project_root, output_root)
+    registry.refresh()
+
+    cruise_altitude_m = float(payload.get("cruise_altitude_m", 65.0))
+    bundle_id = payload.get("scene_bundle_id")
+    bench_id = payload.get("benchmark_id")
+    uploaded_bench = payload.get("uploaded_benchmark")
+
+    # Case 1: Load a precomputed scene bundle without trajectories
+    if bundle_id and not bench_id and not uploaded_bench:
+        run_dir = registry.bundles_by_id.get(str(bundle_id))
+        if run_dir is None:
+            raise FileNotFoundError(f"未找到场景包: {bundle_id}")
+        resp = _bundle_response(run_dir, cruise_height_m=cruise_altitude_m)
+        resp["replay"] = None
+        return resp
+
+    # Case 2: Load benchmark trajectories (either discovered on disk or uploaded from browser)
+    if isinstance(uploaded_bench, dict):
+        bench_data = uploaded_bench
+        bench_label = str(payload.get("uploaded_name", "本地导入轨迹"))
+    elif bench_id:
+        bench_path = registry.benchmarks_by_id.get(str(bench_id))
+        if bench_path is None:
+            raise FileNotFoundError(f"未找到实验结果文件: {bench_id}")
+        bench_data = json.loads(bench_path.read_text(encoding="utf-8"))
+        bench_label = bench_path.parent.name
+    else:
+        raise ValueError("请指定实验结果集、导入轨迹 JSON 或选择预计算场景包。")
+
+    # Normalize standalone single-trajectory JSON into benchmark schema if needed
+    if "methods" not in bench_data and ("path_xy" in bench_data or "positions_m" in bench_data):
+        pts = bench_data.get("path_xy")
+        if pts is None and "positions_m" in bench_data:
+            pts = [[p[0], p[1]] for p in bench_data["positions_m"]]
+        city_key = str(payload.get("city") or bench_data.get("city") or "irregular_midrise")
+        bench_data = {
+            "config": {"dt": float(bench_data.get("dt", 0.2))},
+            "methods": {
+                str(bench_data.get("method", "Imported Trajectory")): {
+                    "trajectories": {
+                        city_key: {
+                            "m0": {
+                                "mission_name": "m0",
+                                "start_xy": pts[0] if pts else [100.0, 100.0],
+                                "goal_xy": pts[-1] if pts else [900.0, 900.0],
+                                "path_xy": pts or [],
+                                "sinrs_db": bench_data.get("sinrs_db", []),
+                                "clearances_m": bench_data.get("clearances_m", []),
+                                "goal_reached": bool(bench_data.get("goal_reached", True)),
+                                "collision": bool(bench_data.get("collision", False)),
+                            }
+                        }
+                    }
+                }
+            },
+        }
+
+    # Determine available cities in this benchmark
+    available_cities: list[str] = []
+    for m_val in bench_data.get("methods", {}).values():
+        if isinstance(m_val, dict):
+            for c_key in m_val.get("trajectories", {}).keys():
+                if c_key not in available_cities:
+                    available_cities.append(c_key)
+    if not available_cities:
+        raise ValueError("该 JSON 文件中未包含可回放的 trajectories 轨迹数据。")
+
+    city_name = str(payload.get("city") or available_cities[0])
+    if city_name not in available_cities:
+        city_name = available_cities[0]
+
+    # Locate matching precomputed 3D city + Sionna RT bundle, or synthesize deterministic city
+    run_dir = (
+        registry.bundles_by_id.get(str(bundle_id))
+        if bundle_id
+        else registry.resolve_city_bundle(city_name, bench_data.get("config"))
+    )
+    if run_dir is not None:
+        resp = _bundle_response(run_dir, cruise_height_m=cruise_altitude_m)
+        scene_obj = load_scene(run_dir / "scene.json")
+        radio_lookup = (
+            _load_radio_lookup(str(run_dir)) if (run_dir / "radio_volume.npz").is_file() else None
+        )
+    else:
+        # Fallback: generate exact procedural city for this morphology & test seed
+        preset_profile = CITY_PROFILES.get(city_name, CITY_PROFILES["irregular_midrise"])
+        bs_cfg = load_config(project_root / "configs" / "base_station_profiles" / "isac_49_experimental_1km.yaml")
+        seed = DEFAULT_TEST_SEEDS.get(city_name, 202692)
+        gen_payload = {
+            "name": f"replay_{city_name}",
+            "seed": seed,
+            "city": {
+                "size_m": [1000.0, 1000.0],
+                "morphology": preset_profile["morphology"],
+                "building": {"profile": city_name, **_jsonable(preset_profile["building"])},
+                "roads": _jsonable(preset_profile["roads"]),
+                "base_stations": _jsonable(asdict(bs_cfg.city.base_stations)),
+                "task": {"altitude_m": cruise_altitude_m, "altitude_range_m": [35, 115], "count": 1},
+                "validation": {"grid_resolution_m": 5, "minimum_largest_component_fraction": 0.95},
+            },
+            "antenna_model": bs_cfg.city.base_stations.antenna_model,
+            "radio": {"enabled": False, "quality": "quick", "height_m": cruise_altitude_m},
+        }
+        resp = generate_visualizer_run(gen_payload, project_root, output_root=output_root)
+        gen_dir = _run_dir(output_root, resp["run_id"])
+        scene_obj = load_scene(gen_dir / "scene.json")
+        radio_lookup = None
+
+    replay_data = reconstruct_city_trajectories(
+        bench_data,
+        city_name,
+        scene=scene_obj,
+        radio_lookup=radio_lookup,
+        cruise_altitude_m=cruise_altitude_m,
+    )
+    replay_data["source_label"] = bench_label
+    replay_data["available_cities"] = available_cities
+    resp["replay"] = replay_data
+    return resp
+
+
+_RECORD_SESSIONS: dict[str, dict[str, Any]] = {}
+_RECORD_LOCK = threading.Lock()
+
+
+def _resolve_replay_export_dir(output_root: Path, project_root: Path | None = None) -> Path:
+    env_dir = os.environ.get("WCF_REPLAY_EXPORT_DIR", "").strip()
+    if env_dir:
+        target = Path(env_dir).expanduser()
+        target.mkdir(parents=True, exist_ok=True)
+        return target
+    local_dir = load_local_paths_config(project_root or PROJECT_ROOT).get("replay_export_dir", "")
+    if isinstance(local_dir, str) and local_dir.strip():
+        target = Path(local_dir.strip()).expanduser()
+        if target.parent.exists():
+            target.mkdir(parents=True, exist_ok=True)
+            return target
+    fallback = output_root / "replay_3d"
+    fallback.mkdir(parents=True, exist_ok=True)
+    return fallback
+
+
+def start_recording_session(output_root: Path, payload: dict[str, Any]) -> dict[str, Any]:
+    if not isinstance(payload, dict):
+        raise TypeError("Request must be a JSON object.")
+    raw_name = str(payload.get("basename") or "aerocity_sinr_replay")
+    safe_name = re.sub(r"[^A-Za-z0-9._-]+", "_", raw_name).strip("._") or "aerocity_sinr_replay"
+    fps = float(max(5, min(60, int(payload.get("fps", 30)))))
+    width = int(max(320, min(1920, int(payload.get("width", 1280)))))
+    height = int(max(240, min(1080, int(payload.get("height", 720)))))
+
+    import cv2
+
+    export_dir = _resolve_replay_export_dir(output_root)
+    mp4_path = export_dir / f"{safe_name}.mp4"
+    writer = cv2.VideoWriter(
+        str(mp4_path),
+        cv2.VideoWriter_fourcc(*"mp4v"),
+        fps,
+        (width, height),
+    )
+    if not writer.isOpened():
+        raise RuntimeError(f"无法打开视频编码器写入: {mp4_path}")
+
+    session_id = uuid.uuid4().hex[:12]
+    with _RECORD_LOCK:
+        _RECORD_SESSIONS[session_id] = {
+            "basename": safe_name,
+            "export_dir": export_dir,
+            "mp4_path": mp4_path,
+            "fps": fps,
+            "width": width,
+            "height": height,
+            "writer": writer,
+            "frames_rgb": [],
+            "frame_count": 0,
+        }
+    return {"ok": True, "session_id": session_id, "mp4_path": str(mp4_path)}
+
+
+def append_recording_frame(payload: dict[str, Any]) -> dict[str, Any]:
+    if not isinstance(payload, dict):
+        raise TypeError("Request must be a JSON object.")
+    session_id = str(payload.get("session_id") or "")
+    data_url = str(payload.get("image_data_url") or "")
+    if not session_id or "," not in data_url:
+        raise ValueError("Missing session_id or invalid image_data_url.")
+
+    import cv2
+    import numpy as np
+    from PIL import Image
+
+    with _RECORD_LOCK:
+        sess = _RECORD_SESSIONS.get(session_id)
+    if sess is None:
+        raise ValueError(f"Unknown recording session: {session_id}")
+
+    b64 = data_url.split(",", 1)[1]
+    raw_bytes = base64.b64decode(b64)
+    img = Image.open(io.BytesIO(raw_bytes)).convert("RGB")
+    target_size = (sess["width"], sess["height"])
+    if img.size != target_size:
+        img = img.resize(target_size, Image.Resampling.LANCZOS)
+    rgb = np.asarray(img, dtype=np.uint8)
+    bgr = cv2.cvtColor(rgb, cv2.COLOR_RGB2BGR)
+
+    with _RECORD_LOCK:
+        sess["writer"].write(bgr)
+        sess["frame_count"] += 1
+        # Keep every 2nd frame for compact GIF & keyframe sheet generation
+        if len(sess["frames_rgb"]) == 0 or sess["frame_count"] % 2 == 0:
+            sess["frames_rgb"].append(rgb)
+        count = sess["frame_count"]
+    return {"ok": True, "frame_count": count}
+
+
+def finish_recording_session(payload: dict[str, Any]) -> dict[str, Any]:
+    if not isinstance(payload, dict):
+        raise TypeError("Request must be a JSON object.")
+    session_id = str(payload.get("session_id") or "")
+    with _RECORD_LOCK:
+        sess = _RECORD_SESSIONS.pop(session_id, None)
+    if sess is None:
+        raise ValueError(f"Unknown recording session: {session_id}")
+
+    from PIL import Image
+
+    sess["writer"].release()
+    export_dir: Path = sess["export_dir"]
+    safe_name: str = sess["basename"]
+    mp4_path: Path = sess["mp4_path"]
+    gif_path = export_dir / f"{safe_name}.gif"
+    keyframes_path = export_dir / f"{safe_name}_keyframes.png"
+
+    sampled_frames = sess["frames_rgb"]
+    if sampled_frames:
+        gif_imgs = [
+            Image.fromarray(arr).resize((800, 450), Image.Resampling.LANCZOS).convert("P", palette=Image.Palette.ADAPTIVE, colors=128)
+            for arr in sampled_frames
+        ]
+        gif_duration_ms = max(40, int(round(1000.0 / max(1.0, sess["fps"] / 2.0))))
+        gif_imgs[0].save(
+            gif_path,
+            save_all=True,
+            append_images=gif_imgs[1:],
+            duration=gif_duration_ms,
+            loop=0,
+            optimize=True,
+        )
+
+        # Build 2x2 keyframe sheet (1280 x 720)
+        n_s = len(sampled_frames)
+        pick_indices = [
+            min(n_s - 1, int(round(r * (n_s - 1))))
+            for r in (0.08, 0.36, 0.68, 0.96)
+        ]
+        tile_w, tile_h = 640, 360
+        sheet = Image.new("RGB", (tile_w * 2, tile_h * 2), (248, 250, 252))
+        for k, idx in enumerate(pick_indices):
+            tile = Image.fromarray(sampled_frames[idx]).resize((tile_w, tile_h), Image.Resampling.LANCZOS)
+            sheet.paste(tile, ((k % 2) * tile_w, (k // 2) * tile_h))
+        sheet.save(keyframes_path)
+
+    return {
+        "ok": True,
+        "frame_count": sess["frame_count"],
+        "mp4_path": str(mp4_path),
+        "gif_path": str(gif_path) if gif_path.is_file() else None,
+        "keyframes_path": str(keyframes_path) if keyframes_path.is_file() else None,
+    }
 
 
 def query_visualizer_radio(output_root: Path, payload: dict[str, Any]) -> dict[str, Any]:
@@ -353,6 +731,9 @@ class VisualizerHandler(SimpleHTTPRequestHandler):
         if path == "/api/presets":
             self._send_json(preset_catalog(self.project_root))
             return
+        if path == "/api/experiments":
+            self._send_json(list_visualizer_experiments(self.project_root, self.output_root))
+            return
         if path.startswith("/api/runs/"):
             self._serve_run_file(path)
             return
@@ -362,7 +743,15 @@ class VisualizerHandler(SimpleHTTPRequestHandler):
 
     def do_POST(self) -> None:
         path = urlparse(self.path).path
-        if path not in {"/api/generate", "/api/radio/query"}:
+        allowed_paths = {
+            "/api/generate",
+            "/api/radio/query",
+            "/api/experiments/load",
+            "/api/record/start",
+            "/api/record/frame",
+            "/api/record/finish",
+        }
+        if path not in allowed_paths:
             self._send_json({"error": "Unknown API endpoint."}, HTTPStatus.NOT_FOUND)
             return
         try:
@@ -376,6 +765,18 @@ class VisualizerHandler(SimpleHTTPRequestHandler):
                     self.project_root,
                     output_root=self.output_root,
                 )
+            elif path == "/api/experiments/load":
+                result = load_visualizer_experiment(
+                    payload,
+                    self.project_root,
+                    self.output_root,
+                )
+            elif path == "/api/record/start":
+                result = start_recording_session(self.output_root, payload)
+            elif path == "/api/record/frame":
+                result = append_recording_frame(payload)
+            elif path == "/api/record/finish":
+                result = finish_recording_session(payload)
             else:
                 result = query_visualizer_radio(self.output_root, payload)
             self._send_json(result)
@@ -391,10 +792,15 @@ class VisualizerHandler(SimpleHTTPRequestHandler):
             self.send_error(HTTPStatus.NOT_FOUND)
             return
         run_id, filename = parts[2], parts[3]
-        if Path(run_id).name != run_id or filename not in DOWNLOAD_FILES:
+        if filename not in DOWNLOAD_FILES:
             self.send_error(HTTPStatus.NOT_FOUND)
             return
-        target = self.output_root / run_id / filename
+        try:
+            run_dir = _run_dir(self.output_root, run_id)
+        except (ValueError, FileNotFoundError):
+            self.send_error(HTTPStatus.NOT_FOUND)
+            return
+        target = run_dir / filename
         if not target.is_file():
             self.send_error(HTTPStatus.NOT_FOUND)
             return

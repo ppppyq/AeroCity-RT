@@ -16,6 +16,7 @@ dist/
 # Generated outputs and caches
 outputs/
 examples/outputs/
+.wcf_local.json
 *.staging-*/
 *.failed-*/
 

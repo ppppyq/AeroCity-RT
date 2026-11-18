@@ -30,6 +30,7 @@
         <button id="city-tab" class="tab is-active" type="button" role="tab" aria-selected="true" aria-controls="city-panel">城市</button>
         <button id="station-tab" class="tab" type="button" role="tab" aria-selected="false" aria-controls="station-panel">基站</button>
         <button id="radio-tab" class="tab" type="button" role="tab" aria-selected="false" aria-controls="radio-panel">无线与无人机</button>
+        <button id="replay-tab" class="tab" type="button" role="tab" aria-selected="false" aria-controls="replay-panel">轨迹回放</button>
       </div>
 
       <form id="generator-form">
@@ -180,6 +181,111 @@
           </fieldset>
         </section>
 
+        <section id="replay-panel" class="tab-panel" role="tabpanel" aria-labelledby="replay-tab" hidden>
+          <fieldset class="section-block feature-block">
+            <legend>实验数据源与三维场景</legend>
+            <div class="inline-action-row span-2">
+              <label class="field grow">本地实验结果集
+                <select id="replay-benchmark-select">
+                  <option value="">正在扫描本地实验结果…</option>
+                </select>
+              </label>
+              <button id="replay-refresh-btn" class="icon-button align-end" type="button" title="重新扫描本地实验目录" aria-label="重新扫描本地实验目录"><i data-lucide="refresh-cw"></i></button>
+            </div>
+            <div class="inline-action-row span-2">
+              <button id="replay-upload-btn" class="btn grow" type="button"><i data-lucide="folder-open"></i><span id="replay-upload-label">导入轨迹 JSON…</span></button>
+              <input id="replay-file-input" type="file" accept=".json,application/json" hidden>
+            </div>
+            <label class="field span-2">测试城市
+              <select id="replay-city-select">
+                <option value="irregular_midrise">不规则中层城区 (irregular_midrise)</option>
+                <option value="compact_radial_lowrise">紧凑放射低层 (compact_radial_lowrise)</option>
+              </select>
+            </label>
+            <button id="replay-load-btn" class="btn btn-primary span-2" type="button"><i data-lucide="film"></i><span>加载三维场景与实验轨迹</span></button>
+            <details class="preset-details span-2 standalone-details">
+              <summary>仅加载预计算 Sionna RT 城市包</summary>
+              <div class="details-body">
+                <label class="field">场景数据包
+                  <select id="replay-bundle-select"><option value="">未发现场景包</option></select>
+                </label>
+                <button id="replay-load-bundle-btn" class="btn" type="button"><i data-lucide="database"></i><span>加载该三维无线城市</span></button>
+              </div>
+            </details>
+          </fieldset>
+
+          <fieldset class="section-block feature-block">
+            <legend>任务航线与对比算法</legend>
+            <label class="field span-2">测试航线 (Mission)
+              <select id="replay-mission-select" disabled><option value="">请先加载实验轨迹</option></select>
+            </label>
+            <label class="field span-2">主视角跟随算法
+              <select id="replay-method-select" disabled><option value="">请先加载实验轨迹</option></select>
+            </label>
+            <div id="replay-summary-card" class="preset-summary span-2" hidden>
+              <div class="preset-summary-heading">
+                <span id="replay-summary-title">航线指标</span>
+                <span id="replay-outcome-chip" class="preset-chip preset-chip-evidence">—</span>
+              </div>
+              <p id="replay-summary-metrics" class="preset-note">—</p>
+            </div>
+            <label class="feature-switch span-2">
+              <span><strong>同屏显示其余对比算法轨迹</strong><small>以不同颜色叠加基线航迹与碰撞位置</small></span>
+              <input id="replay-compare-all" type="checkbox" role="switch" checked>
+            </label>
+            <label class="feature-switch span-2">
+              <span><strong>显示服务基站实时无线连线</strong><small>颜色随 SINR 渐变，低于 0 dB 呈深紫色中断告警</small></span>
+              <input id="replay-bs-link" type="checkbox" role="switch" checked>
+            </label>
+            <p class="feature-note span-2">体场与轨迹颜色随 SINR 动态渐变：深紫(&lt;0dB 中断差) → 蓝青(0~6dB) → 翠绿(6~14dB) → 亮黄(&gt;18dB 质量优)</p>
+          </fieldset>
+
+          <fieldset class="section-block feature-block">
+            <legend>后上方追尾视角 · 3D 雷达 · 空间体场</legend>
+            <label class="field span-2">回放时间轴 <span id="replay-time-label">0.0 s / 0.0 s</span>
+              <input id="replay-progress" type="range" min="0" max="1000" step="1" value="0" disabled>
+            </label>
+            <div class="inline-action-row span-2">
+              <button id="replay-play-btn" class="btn grow" type="button" disabled><i data-lucide="play"></i><span>播放回放</span></button>
+              <button id="replay-record-btn" class="btn grow" type="button" disabled><i data-lucide="video"></i><span>录制视频</span></button>
+            </div>
+            <label class="field span-2">倍速
+              <select id="replay-speed">
+                <option value="0.5">0.5× 慢放</option>
+                <option value="1" selected>1.0× 实时</option>
+                <option value="2">2.0× 倍速</option>
+                <option value="3">3.0× 快进</option>
+              </select>
+            </label>
+            <label class="feature-switch span-2">
+              <span><strong>无人机后上方追尾俯视跟随</strong><small>相机自动沿航向置于机体后上方俯视</small></span>
+              <input id="chase-follow-switch" type="checkbox" role="switch" checked>
+            </label>
+            <label class="field">后撤距离 <span id="chase-dist-val">28 m</span>
+              <input id="chase-distance" type="range" min="12" max="140" step="2" value="28">
+            </label>
+            <label class="field">俯视高差 <span id="chase-height-val">13 m</span>
+              <input id="chase-height" type="range" min="4" max="80" step="1" value="13">
+            </label>
+            <label class="field span-2">三维空间 SINR 透明度映射
+              <select id="volumetric-mode">
+                <option value="balanced" selected>均衡空间体场（SINR 色彩与透明度联动）</option>
+                <option value="outage_focus">突出盲区与干扰（低 SINR 街谷高不透明）</option>
+                <option value="corridor_focus">突出优质走廊（高 SINR 视距通道高不透明）</option>
+              </select>
+            </label>
+            <label class="field">体场不透明度增益 <span id="volumetric-opacity-val">1.00×</span>
+              <input id="volumetric-opacity" type="range" min="0.2" max="1.8" step="0.05" value="1.0">
+            </label>
+            <label class="field">机载 3D LiDAR
+              <select id="lidar-style">
+                <option value="rays_and_points" selected>三维点云 + 扫描束</option>
+                <option value="points_only">仅三维障碍点云</option>
+              </select>
+            </label>
+          </fieldset>
+        </section>
+
         <div class="form-footer">
           <div id="form-status" class="form-status" aria-live="polite">准备生成</div>
           <button id="generate-button" class="btn btn-primary" type="submit"><i data-lucide="sparkles"></i><span id="generate-label">生成三维城市</span></button>
@@ -190,8 +296,9 @@
     <section class="viewport-shell" aria-label="三维城市视图">
       <div class="viewport-toolbar">
         <div class="view-actions">
-          <button id="reset-camera" class="icon-button" type="button" aria-label="重置透视视角" data-tooltip="重置透视视角"><i data-lucide="rotate-ccw"></i></button>
-          <button id="top-camera" class="icon-button" type="button" aria-label="切换俯视视角" data-tooltip="俯视视角"><i data-lucide="map"></i></button>
+          <button id="reset-camera" class="icon-button" type="button" aria-label="重置透视视角" title="重置透视视角"><i data-lucide="rotate-ccw"></i></button>
+          <button id="top-camera" class="icon-button" type="button" aria-label="切换俯视视角" title="俯视视角"><i data-lucide="map"></i></button>
+          <button id="chase-camera" class="icon-button" type="button" aria-label="无人机后上方追尾俯视视角" title="无人机后上方追尾俯视视角"><i data-lucide="navigation"></i></button>
         </div>
         <div class="layer-toggles" aria-label="图层显示">
           <label><input type="checkbox" data-layer="buildings" checked>建筑</label>
@@ -199,7 +306,9 @@
           <label><input type="checkbox" data-layer="stations" checked>基站</label>
           <label><input type="checkbox" data-layer="sectors" checked>扇区</label>
           <label><input type="checkbox" data-layer="tasks" checked>任务</label>
-          <label><input type="checkbox" data-layer="radio" disabled>无线</label>
+          <label><input type="checkbox" data-layer="radio" disabled>无线切片</label>
+          <label><input type="checkbox" data-layer="volumetric" disabled>三维体场</label>
+          <label><input type="checkbox" data-layer="lidar" checked>3D雷达</label>
           <label><input type="checkbox" data-layer="trajectory" checked>轨迹</label>
           <label><input type="checkbox" data-layer="uav" checked>无人机</label>
         </div>
@@ -214,7 +323,7 @@
           <span><strong id="stat-coverage">—</strong> 覆盖率</span>
         </div>
         <div class="scene-legend" aria-label="地图图例">
-          <span><i class="legend-mark building"></i>建筑</span><span><i class="legend-mark station"></i>基站</span><span><i class="legend-mark start"></i>起点</span><span><i class="legend-mark goal"></i>终点</span><span><i class="legend-mark uav"></i>虚拟无人机</span>
+          <span><i class="legend-mark building"></i>建筑</span><span><i class="legend-mark station"></i>基站</span><span><i class="legend-mark start"></i>起点</span><span><i class="legend-mark goal"></i>终点</span><span><i class="legend-mark uav"></i>无人机</span><span><i class="legend-mark lidar"></i>3D LiDAR</span>
         </div>
         <div id="radio-legend" class="radio-map-panel" hidden aria-live="polite">
           <div class="radio-map-heading"><strong id="radio-legend-label">最强宽带 RSS 信道地图</strong><span id="radio-map-height">—</span></div>
@@ -224,9 +333,11 @@
           <div id="radio-map-carrier" class="radio-map-carrier">—</div>
         </div>
         <div id="rf-panel" class="rf-panel card" hidden aria-live="polite">
-          <div class="rf-heading"><strong>当前位置无线观测</strong><span id="rf-backend">Sionna RT 离线地图</span></div>
+          <div class="rf-heading"><strong>机载实时状态与无线观测</strong><span id="rf-backend">Sionna RT 离线地图</span></div>
           <dl>
-            <dt>位置</dt><dd id="rf-position">—</dd>
+            <dt>三维位置</dt><dd id="rf-position">—</dd>
+            <dt>速度 / 姿态</dt><dd id="rf-kinematics">—</dd>
+            <dt>最小障碍净空</dt><dd id="rf-clearance">—</dd>
             <dt>最强宽带 RSS</dt><dd id="rf-rsrp">—</dd>
             <dt>全频复用 SINR</dt><dd id="rf-sinr">—</dd>
             <dt>服务小区</dt><dd id="rf-cell">—</dd>
