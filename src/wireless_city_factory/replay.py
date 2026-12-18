@@ -18,6 +18,7 @@ from .schema import Scene, load_scene
 CITY_LABELS_ZH = {
     "dense_highrise_grid": "密集高层网格",
     "irregular_midrise": "不规则中层城区",
+    "compact_radial_midrise": "紧凑放射中层",
     "compact_radial_lowrise": "紧凑放射低层",
     "sparse_suburban": "稀疏低层郊区",
 }
@@ -25,6 +26,7 @@ CITY_LABELS_ZH = {
 DEFAULT_TEST_SEEDS = {
     "dense_highrise_grid": 202691,
     "irregular_midrise": 202692,
+    "compact_radial_midrise": 202693,
     "compact_radial_lowrise": 202693,
     "sparse_suburban": 202694,
 }
@@ -293,12 +295,16 @@ class ExperimentRegistry:
         self.bundles_by_id: dict[str, Path] = {}
         self.city_seed_bundles: dict[tuple[str, int], Path] = {}
         self.city_name_bundles: dict[str, Path] = {}
+        self.city_seed_bundles_50m: dict[tuple[str, int], Path] = {}
+        self.city_name_bundles_50m: dict[str, Path] = {}
 
     def refresh(self) -> dict[str, Any]:
         self.benchmarks_by_id.clear()
         self.bundles_by_id.clear()
         self.city_seed_bundles.clear()
         self.city_name_bundles.clear()
+        self.city_seed_bundles_50m.clear()
+        self.city_name_bundles_50m.clear()
 
         benchmarks_meta: list[dict[str, Any]] = []
         bundles_meta: list[dict[str, Any]] = []
@@ -370,14 +376,22 @@ class ExperimentRegistry:
         is_test = run_dir.parent.name.lower() == "test" or (
             isinstance(seed, int) and seed in DEFAULT_TEST_SEEDS.values()
         )
+        is_50m = "_50m" in str(run_dir).lower()
+        seed_map = self.city_seed_bundles_50m if is_50m else self.city_seed_bundles
+        name_map = self.city_name_bundles_50m if is_50m else self.city_name_bundles
         if profile in CITY_LABELS_ZH and isinstance(seed, int):
-            self.city_seed_bundles[(profile, int(seed))] = run_dir
-            if is_test or profile not in self.city_name_bundles:
-                self.city_name_bundles[profile] = run_dir
+            seed_map[(profile, int(seed))] = run_dir
+            if is_test or profile not in name_map:
+                name_map[profile] = run_dir
 
         split_tag = "测试集" if is_test else ("训练集" if run_dir.parent.name.lower() == "train" else "本地场景")
         zh = CITY_LABELS_ZH.get(profile, profile)
-        label = f"[{split_tag}] {zh} (seed={seed})" if seed is not None else f"[{split_tag}] {run_dir.name}"
+        alt_tag = " · 50m" if is_50m else ""
+        label = (
+            f"[{split_tag}] {zh}{alt_tag} (seed={seed})"
+            if seed is not None
+            else f"[{split_tag}] {run_dir.name}{alt_tag}"
+        )
         return {
             "bundle_id": bundle_id,
             "name": run_dir.name,
@@ -444,19 +458,36 @@ class ExperimentRegistry:
                 return int(digits)
         return None
 
-    def resolve_city_bundle(self, city_name: str, bench_config: dict[str, Any] | None = None) -> Path | None:
+    def resolve_city_bundle(
+        self,
+        city_name: str,
+        bench_config: dict[str, Any] | None = None,
+        *,
+        bench_path: Path | None = None,
+    ) -> Path | None:
         if not self.bundles_by_id:
             self.refresh()
-        if isinstance(bench_config, dict):
-            for pair in bench_config.get("test_cities", []):
+        is_50m = (bench_path is not None and "_50m" in str(bench_path).lower()) or (
+            isinstance(bench_config, dict) and abs(float(bench_config.get("h_uav_m", 65.0)) - 50.0) < 1.0
+        )
+        pairs = (
+            (self.city_seed_bundles_50m, self.city_name_bundles_50m),
+            (self.city_seed_bundles, self.city_name_bundles),
+        )
+        ordered = pairs if is_50m else (pairs[1], pairs[0])
+        test_cities = bench_config.get("test_cities", []) if isinstance(bench_config, dict) else []
+        default_seed = DEFAULT_TEST_SEEDS.get(city_name)
+        for seed_map, name_map in ordered:
+            for pair in test_cities:
                 if isinstance(pair, list) and len(pair) == 2 and str(pair[0]) == city_name:
-                    candidate = self.city_seed_bundles.get((city_name, int(pair[1])))
+                    candidate = seed_map.get((city_name, int(pair[1])))
                     if candidate is not None:
                         return candidate
-        default_seed = DEFAULT_TEST_SEEDS.get(city_name)
-        if default_seed is not None and (city_name, default_seed) in self.city_seed_bundles:
-            return self.city_seed_bundles[(city_name, default_seed)]
-        return self.city_name_bundles.get(city_name)
+            if default_seed is not None and (city_name, default_seed) in seed_map:
+                return seed_map[(city_name, default_seed)]
+            if city_name in name_map:
+                return name_map[city_name]
+        return None
 
 
 def reconstruct_city_trajectories(

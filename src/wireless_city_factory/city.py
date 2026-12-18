@@ -662,54 +662,127 @@ def _spaced_street_site_order(
     width: float,
     depth: float,
 ) -> list[tuple[float, float, float, str | None]]:
-    """Choose a deterministic road-site packing without relaxing separation."""
+    """Choose an interior-uniform, deterministic road-site packing via CVT Lloyd snapping."""
     if not candidates or target <= 0:
         return []
-    center = (width / 2.0, depth / 2.0)
-    seed_indices = sorted(
-        range(len(candidates)),
-        key=lambda index: (
-            math.hypot(candidates[index][0] - center[0], candidates[index][1] - center[1]),
-            candidates[index][1],
-            candidates[index][0],
+    import numpy as np
+
+    center = np.array([width / 2.0, depth / 2.0], dtype=np.float64)
+    all_xy = np.array([(c[0], c[1]) for c in candidates], dtype=np.float64)
+
+    base_margin = min(0.11 * min(width, depth), max(75.0, 0.36 * minimum_separation_m))
+    eff_margin = base_margin
+    pool_idx: np.ndarray = np.arange(len(candidates))
+    for _ in range(8):
+        mask = (
+            (all_xy[:, 0] >= eff_margin)
+            & (all_xy[:, 0] <= width - eff_margin)
+            & (all_xy[:, 1] >= eff_margin)
+            & (all_xy[:, 1] <= depth - eff_margin)
+        )
+        if int(np.sum(mask)) >= target:
+            pool_idx = np.flatnonzero(mask)
+            break
+        eff_margin *= 0.7
+    else:
+        eff_margin = 0.0
+
+    pool = [candidates[int(i)] for i in pool_idx]
+    pool_xy = all_xy[pool_idx]
+
+    lo_x, hi_x = eff_margin, width - eff_margin
+    lo_y, hi_y = eff_margin, depth - eff_margin
+    if hi_x <= lo_x + 1.0:
+        lo_x, hi_x = 0.0, width
+    if hi_y <= lo_y + 1.0:
+        lo_y, hi_y = 0.0, depth
+    gx = np.linspace(lo_x, hi_x, 25, dtype=np.float64)
+    gy = np.linspace(lo_y, hi_y, 25, dtype=np.float64)
+    gxx, gyy = np.meshgrid(gx, gy, indexing="xy")
+    grid_pts = np.column_stack([gxx.ravel(), gyy.ravel()])
+
+    # Deterministic FPS seed centroids on interior grid
+    k_cent = min(target, len(grid_pts))
+    first_idx = int(np.argmin(np.sum((grid_pts - center[None, :]) ** 2, axis=1)))
+    cent_list = [grid_pts[first_idx]]
+    min_d2 = np.sum((grid_pts - cent_list[0][None, :]) ** 2, axis=1)
+    while len(cent_list) < k_cent:
+        nxt = int(np.argmax(min_d2))
+        cent_list.append(grid_pts[nxt])
+        d2_new = np.sum((grid_pts - grid_pts[nxt][None, :]) ** 2, axis=1)
+        min_d2 = np.minimum(min_d2, d2_new)
+    centroids = np.stack(cent_list, axis=0)
+
+    # 25 iterations of Lloyd relaxation for near-hexagonal uniform cell layout
+    for _ in range(25):
+        dist2 = np.sum((grid_pts[:, None, :] - centroids[None, :, :]) ** 2, axis=-1)
+        labels = np.argmin(dist2, axis=1)
+        for ci in range(k_cent):
+            members = grid_pts[labels == ci]
+            if len(members) > 0:
+                centroids[ci] = np.mean(members, axis=0)
+
+    cent_order = sorted(
+        range(k_cent),
+        key=lambda i: (
+            math.hypot(float(centroids[i, 0] - center[0]), float(centroids[i, 1] - center[1])),
+            float(centroids[i, 1]),
+            float(centroids[i, 0]),
         ),
     )
-    best: list[tuple[float, float, float, str | None]] = []
-    for seed_index in seed_indices:
-        selected = [candidates[seed_index]]
-        remaining = [
-            candidate for index, candidate in enumerate(candidates) if index != seed_index
-        ]
-        while remaining and len(selected) < target:
-            eligible = [
-                candidate
-                for candidate in remaining
-                if all(
-                    math.hypot(candidate[0] - item[0], candidate[1] - item[1])
-                    >= minimum_separation_m
-                    for item in selected
-                )
-            ]
-            if not eligible:
-                break
-            next_candidate = max(
-                eligible,
-                key=lambda candidate: (
-                    min(
-                        math.hypot(candidate[0] - item[0], candidate[1] - item[1])
-                        for item in selected
-                    ),
-                    -candidate[1],
-                    -candidate[0],
-                ),
-            )
-            selected.append(next_candidate)
-            remaining.remove(next_candidate)
-        if len(selected) > len(best):
-            best = selected
-        if len(best) >= target:
-            return best
-    return best
+
+    selected_idx: list[int] = []
+    min_sep2 = max(0.0, float(minimum_separation_m)) ** 2
+    used = np.zeros(len(pool), dtype=bool)
+    min_to_sel2 = np.full(len(pool), np.inf, dtype=np.float64)
+
+    for ci in cent_order:
+        if len(selected_idx) >= target:
+            break
+        eligible = (~used) & (min_to_sel2 >= min_sep2 - 1e-7)
+        if not np.any(eligible):
+            break
+        d_cent2 = np.sum((pool_xy - centroids[ci][None, :]) ** 2, axis=1)
+        cand_order = np.flatnonzero(eligible)
+        best_pos = int(cand_order[int(np.argmin(d_cent2[cand_order]))])
+        selected_idx.append(best_pos)
+        used[best_pos] = True
+        d_new2 = np.sum((pool_xy - pool_xy[best_pos][None, :]) ** 2, axis=1)
+        min_to_sel2 = np.minimum(min_to_sel2, d_new2)
+
+    # Fill any unsnapped slots via vectorized farthest-point selection among remaining eligible interior candidates
+    while len(selected_idx) < target:
+        eligible = (~used) & (min_to_sel2 >= min_sep2 - 1e-7)
+        if not np.any(eligible):
+            break
+        elig_idx = np.flatnonzero(eligible)
+        best_pos = int(elig_idx[int(np.argmax(min_to_sel2[elig_idx]))])
+        selected_idx.append(best_pos)
+        used[best_pos] = True
+        d_new2 = np.sum((pool_xy - pool_xy[best_pos][None, :]) ** 2, axis=1)
+        min_to_sel2 = np.minimum(min_to_sel2, d_new2)
+
+    selected = [pool[i] for i in selected_idx]
+
+    # Safety fallback across full candidate set only if interior margin leaves < target slots
+    if len(selected) < target and len(pool) < len(candidates):
+        sel_xy = np.array([(s[0], s[1]) for s in selected], dtype=np.float64) if selected else np.zeros((0, 2))
+        rem = [c for c in candidates if c not in selected]
+        while len(selected) < target and rem:
+            rem_xy = np.array([(c[0], c[1]) for c in rem], dtype=np.float64)
+            if len(sel_xy) == 0:
+                best_r = int(np.argmin(np.sum((rem_xy - center[None, :]) ** 2, axis=1)))
+            else:
+                d2 = np.min(np.sum((rem_xy[:, None, :] - sel_xy[None, :, :]) ** 2, axis=-1), axis=1)
+                elig = np.flatnonzero(d2 >= min_sep2 - 1e-7)
+                if len(elig) == 0:
+                    break
+                best_r = int(elig[int(np.argmax(d2[elig]))])
+            chosen = rem.pop(best_r)
+            selected.append(chosen)
+            sel_xy = np.vstack([sel_xy, np.array([[chosen[0], chosen[1]]])]) if len(sel_xy) else np.array([[chosen[0], chosen[1]]])
+
+    return selected
 
 
 def _tasks(roads: list[dict[str, Any]], width: float, depth: float, config: CityConfig, rng: random.Random) -> list[dict[str, Any]]:

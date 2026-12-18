@@ -433,6 +433,7 @@ def load_visualizer_experiment(
     bundle_id = payload.get("scene_bundle_id")
     bench_id = payload.get("benchmark_id")
     uploaded_bench = payload.get("uploaded_benchmark")
+    bench_path: Path | None = None
 
     # Case 1: Load a precomputed scene bundle without trajectories
     if bundle_id and not bench_id and not uploaded_bench:
@@ -455,6 +456,15 @@ def load_visualizer_experiment(
         bench_label = bench_path.parent.name
     else:
         raise ValueError("请指定实验结果集、导入轨迹 JSON 或选择预计算场景包。")
+
+    cfg = bench_data.get("config", {}) if isinstance(bench_data.get("config"), dict) else {}
+    is_50m = (bench_path is not None and "_50m" in str(bench_path).lower()) or (
+        abs(float(cfg.get("h_uav_m", 0.0)) - 50.0) < 1.0
+    )
+    if "h_uav_m" in cfg and cfg["h_uav_m"] is not None:
+        cruise_altitude_m = float(cfg["h_uav_m"])
+    elif is_50m:
+        cruise_altitude_m = 50.0
 
     # Normalize standalone single-trajectory JSON into benchmark schema if needed
     if "methods" not in bench_data and ("path_xy" in bench_data or "positions_m" in bench_data):
@@ -502,7 +512,7 @@ def load_visualizer_experiment(
     run_dir = (
         registry.bundles_by_id.get(str(bundle_id))
         if bundle_id
-        else registry.resolve_city_bundle(city_name, bench_data.get("config"))
+        else registry.resolve_city_bundle(city_name, bench_data.get("config"), bench_path=bench_path)
     )
     if run_dir is not None:
         resp = _bundle_response(run_dir, cruise_height_m=cruise_altitude_m)
@@ -577,6 +587,8 @@ def start_recording_session(output_root: Path, payload: dict[str, Any]) -> dict[
     fps = float(max(5, min(60, int(payload.get("fps", 30)))))
     width = int(max(320, min(1920, int(payload.get("width", 1280)))))
     height = int(max(240, min(1080, int(payload.get("height", 720)))))
+    total_frames = max(1, int(payload.get("total_frames", 180)))
+    gif_stride = max(2, math.ceil(total_frames / 90))
 
     import cv2
 
@@ -600,11 +612,41 @@ def start_recording_session(output_root: Path, payload: dict[str, Any]) -> dict[
             "fps": fps,
             "width": width,
             "height": height,
+            "gif_stride": gif_stride,
             "writer": writer,
             "frames_rgb": [],
             "frame_count": 0,
         }
     return {"ok": True, "session_id": session_id, "mp4_path": str(mp4_path)}
+
+
+def _decode_recording_frame(data_url: str, target_size: tuple[int, int]) -> tuple[Any, Any]:
+    """Decode one base64 image data URL into aligned RGB and BGR numpy arrays."""
+    import cv2
+    import numpy as np
+    from PIL import Image
+
+    if "," not in data_url:
+        raise ValueError("Invalid image_data_url.")
+    b64 = data_url.split(",", 1)[1]
+    raw_bytes = base64.b64decode(b64)
+    img = Image.open(io.BytesIO(raw_bytes)).convert("RGB")
+    if img.size != target_size:
+        img = img.resize(target_size, Image.Resampling.LANCZOS)
+    rgb = np.asarray(img, dtype=np.uint8)
+    bgr = cv2.cvtColor(rgb, cv2.COLOR_RGB2BGR)
+    return rgb, bgr
+
+
+def _append_frame_locked(sess: dict[str, Any], rgb: Any, bgr: Any) -> int:
+    """Write one frame to the active session under `_RECORD_LOCK`."""
+    sess["writer"].write(bgr)
+    sess["frame_count"] += 1
+    stride = int(sess.get("gif_stride", 2))
+    # Keep bounded frames (~90 max) for compact GIF & keyframe sheet generation
+    if len(sess["frames_rgb"]) == 0 or sess["frame_count"] % stride == 0:
+        sess["frames_rgb"].append(rgb)
+    return int(sess["frame_count"])
 
 
 def append_recording_frame(payload: dict[str, Any]) -> dict[str, Any]:
@@ -615,31 +657,56 @@ def append_recording_frame(payload: dict[str, Any]) -> dict[str, Any]:
     if not session_id or "," not in data_url:
         raise ValueError("Missing session_id or invalid image_data_url.")
 
-    import cv2
-    import numpy as np
-    from PIL import Image
+    with _RECORD_LOCK:
+        sess = _RECORD_SESSIONS.get(session_id)
+        if sess is None:
+            raise ValueError(f"Unknown recording session: {session_id}")
+        target_size = (sess["width"], sess["height"])
+
+    rgb, bgr = _decode_recording_frame(data_url, target_size)
+    with _RECORD_LOCK:
+        sess = _RECORD_SESSIONS.get(session_id)
+        if sess is None:
+            raise ValueError(f"Unknown recording session: {session_id}")
+        count = _append_frame_locked(sess, rgb, bgr)
+    return {"ok": True, "frame_count": count}
+
+
+def append_recording_frames(payload: dict[str, Any]) -> dict[str, Any]:
+    """Idempotently decode and append a contiguous batch of video frames."""
+    if not isinstance(payload, dict):
+        raise TypeError("Request must be a JSON object.")
+    session_id = str(payload.get("session_id") or "")
+    start_index = int(payload.get("start_index", 0))
+    frames = payload.get("frames")
+    if not session_id or not isinstance(frames, list) or not frames:
+        raise ValueError("Missing session_id or non-empty frames list.")
 
     with _RECORD_LOCK:
         sess = _RECORD_SESSIONS.get(session_id)
-    if sess is None:
-        raise ValueError(f"Unknown recording session: {session_id}")
+        if sess is None:
+            raise ValueError(f"Unknown recording session: {session_id}")
+        target_size = (sess["width"], sess["height"])
+        written = int(sess["frame_count"])
 
-    b64 = data_url.split(",", 1)[1]
-    raw_bytes = base64.b64decode(b64)
-    img = Image.open(io.BytesIO(raw_bytes)).convert("RGB")
-    target_size = (sess["width"], sess["height"])
-    if img.size != target_size:
-        img = img.resize(target_size, Image.Resampling.LANCZOS)
-    rgb = np.asarray(img, dtype=np.uint8)
-    bgr = cv2.cvtColor(rgb, cv2.COLOR_RGB2BGR)
+    decoded: list[tuple[int, Any, Any]] = []
+    for offset, item in enumerate(frames):
+        frame_idx = start_index + offset
+        if not isinstance(item, str) or "," not in item:
+            raise ValueError(f"Invalid frame payload at index {frame_idx}.")
+        if frame_idx < written:
+            continue
+        rgb, bgr = _decode_recording_frame(item, target_size)
+        decoded.append((frame_idx, rgb, bgr))
 
     with _RECORD_LOCK:
-        sess["writer"].write(bgr)
-        sess["frame_count"] += 1
-        # Keep every 2nd frame for compact GIF & keyframe sheet generation
-        if len(sess["frames_rgb"]) == 0 or sess["frame_count"] % 2 == 0:
-            sess["frames_rgb"].append(rgb)
-        count = sess["frame_count"]
+        sess = _RECORD_SESSIONS.get(session_id)
+        if sess is None:
+            raise ValueError(f"Unknown recording session: {session_id}")
+        for frame_idx, rgb, bgr in decoded:
+            if frame_idx >= sess["frame_count"]:
+                _append_frame_locked(sess, rgb, bgr)
+        count = int(sess["frame_count"])
     return {"ok": True, "frame_count": count}
 
 
@@ -667,7 +734,8 @@ def finish_recording_session(payload: dict[str, Any]) -> dict[str, Any]:
             Image.fromarray(arr).resize((800, 450), Image.Resampling.LANCZOS).convert("P", palette=Image.Palette.ADAPTIVE, colors=128)
             for arr in sampled_frames
         ]
-        gif_duration_ms = max(40, int(round(1000.0 / max(1.0, sess["fps"] / 2.0))))
+        stride = int(sess.get("gif_stride", 2))
+        gif_duration_ms = max(40, int(round(1000.0 * stride / max(1.0, sess["fps"]))))
         gif_imgs[0].save(
             gif_path,
             save_all=True,
@@ -717,12 +785,15 @@ class VisualizerHandler(SimpleHTTPRequestHandler):
         self.output_root = output_root
         super().__init__(*args, directory=str(WEB_ROOT), **kwargs)
 
+    def end_headers(self) -> None:
+        self.send_header("Cache-Control", "no-store")
+        super().end_headers()
+
     def _send_json(self, value: Any, status: HTTPStatus = HTTPStatus.OK) -> None:
         body = json.dumps(value, ensure_ascii=False, allow_nan=False).encode("utf-8")
         self.send_response(status)
         self.send_header("Content-Type", "application/json; charset=utf-8")
         self.send_header("Content-Length", str(len(body)))
-        self.send_header("Cache-Control", "no-store")
         self.end_headers()
         self.wfile.write(body)
 
@@ -749,6 +820,7 @@ class VisualizerHandler(SimpleHTTPRequestHandler):
             "/api/experiments/load",
             "/api/record/start",
             "/api/record/frame",
+            "/api/record/frames",
             "/api/record/finish",
         }
         if path not in allowed_paths:
@@ -775,6 +847,8 @@ class VisualizerHandler(SimpleHTTPRequestHandler):
                 result = start_recording_session(self.output_root, payload)
             elif path == "/api/record/frame":
                 result = append_recording_frame(payload)
+            elif path == "/api/record/frames":
+                result = append_recording_frames(payload)
             elif path == "/api/record/finish":
                 result = finish_recording_session(payload)
             else:
@@ -825,6 +899,7 @@ class ExclusiveThreadingHTTPServer(ThreadingHTTPServer):
     """Prevent multiple Windows processes from sharing the same listening port."""
 
     allow_reuse_address = False
+    request_queue_size = 64
 
     def server_bind(self) -> None:
         exclusive = getattr(socket, "SO_EXCLUSIVEADDRUSE", None)

@@ -1433,6 +1433,7 @@ async function loadSelectedExperiment({ bundleOnly = false } = {}) {
     state.replayTimeS = 0;
 
     if (state.replayActive) {
+      if (result.replay?.cruise_altitude_m != null) setValue("uav-altitude", result.replay.cruise_altitude_m);
       populateReplaySelectors(result.replay);
       setChaseMode(byId("chase-follow-switch").checked);
     } else {
@@ -2525,12 +2526,10 @@ window.recordAeroCityReplayVideo = async function recordAeroCityReplayVideo(opts
   const methodName = methodSel.value;
   const cityKey = state.replay.city || byId("replay-city-select").value || "city";
   const fps = Number(opts.fps || 30);
-  const totalFrames = Math.max(24, Number(opts.totalFrames || 180));
   const width = Number(opts.width || 1280);
   const height = Number(opts.height || 720);
-  const basename = String(opts.basename || `aerocity_sinr_replay_${cityKey}_${missionId}`);
 
-  // Pause live playback & rebuild routes cleanly
+  // Pause live playback & rebuild routes cleanly before computing speed-proportional duration
   state.replayPlaying = false;
   byId("replay-play-btn").innerHTML = '<i data-lucide="play"></i><span>播放回放</span>';
   resetReplayMissionTimeline();
@@ -2545,18 +2544,53 @@ window.recordAeroCityReplayVideo = async function recordAeroCityReplayVideo(opts
   const maxTime = Math.max(0.01, (nPts - 1) * dt);
   state.replayDurationS = maxTime;
 
+  const speedMult = opts.speedMultiplier != null ? Math.max(0.25, Number(opts.speedMultiplier)) : null;
+  const totalFrames = opts.totalFrames != null
+    ? Math.max(24, Number(opts.totalFrames))
+    : speedMult != null
+      ? Math.max(24, Math.min(3600, Math.round((maxTime / speedMult) * fps)))
+      : 180;
+  const methodSlug = methodName.toLowerCase().includes("geometry")
+    ? "geowm"
+    : methodName.toLowerCase().includes("ppo")
+      ? "ppo"
+      : methodName.toLowerCase().includes("apf")
+        ? "apf"
+        : "proposed";
+  const altTag = `${Math.round(Number(state.replay.cruise_altitude_m || 65))}m`;
+  const spdTag = speedMult != null ? `_${Number.isInteger(speedMult) ? speedMult : speedMult.toFixed(1)}x` : "";
+  const basename = String(opts.basename || `aerocity_sinr_replay_${methodSlug}_${altTag}_${cityKey}_${missionId}${spdTag}`);
+
   const offscreen = document.createElement("canvas");
   offscreen.width = width;
   offscreen.height = height;
   const ctx2d = offscreen.getContext("2d");
 
-  const startResp = await fetch("/api/record/start", {
-    method: "POST",
-    headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({ basename, fps, width, height, total_frames: totalFrames }),
-  });
-  const startJson = await startResp.json();
-  if (!startResp.ok) throw new Error(startJson.error || "无法启动录制会话");
+  async function postJsonWithRetry(url, bodyObj, maxAttempts = 4) {
+    const payloadStr = JSON.stringify(bodyObj);
+    let lastErr = null;
+    for (let attempt = 1; attempt <= maxAttempts; attempt += 1) {
+      try {
+        const resp = await fetch(url, {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: payloadStr,
+        });
+        const data = await resp.json().catch(() => ({}));
+        if (!resp.ok) throw new Error(data.error || `HTTP ${resp.status}`);
+        return data;
+      } catch (err) {
+        lastErr = err;
+        if (attempt >= maxAttempts) break;
+        await new Promise((r) => setTimeout(r, 400 * attempt));
+      }
+    }
+    throw lastErr || new Error("网络请求失败");
+  }
+
+  const startJson = await postJsonWithRetry("/api/record/start", {
+    basename, fps, width, height, total_frames: totalFrames,
+  }, 3);
   const sessionId = startJson.session_id;
 
   const recBtn = byId("replay-record-btn");
@@ -2568,7 +2602,10 @@ window.recordAeroCityReplayVideo = async function recordAeroCityReplayVideo(opts
     camera.aspect = width / height;
     camera.updateProjectionMatrix();
 
+    const BATCH_SIZE = 24;
     const stepElapsed = totalFrames > 1 ? maxTime / (totalFrames - 1) : 0;
+    let batchFrames = [];
+    let batchStartIdx = 0;
     for (let fi = 0; fi < totalFrames; fi += 1) {
       const u = totalFrames > 1 ? fi / (totalFrames - 1) : 0;
       state.replayTimeS = u * maxTime;
@@ -2585,29 +2622,22 @@ window.recordAeroCityReplayVideo = async function recordAeroCityReplayVideo(opts
       const stepIdx = Math.min(nPts - 1, Math.floor(exactIdx));
       drawReplayRecordingHud(ctx2d, width, height, track, methodName, state.replayTimeS, stepIdx, nPts);
 
-      const dataUrl = offscreen.toDataURL("image/png");
-      const frameResp = await fetch("/api/record/frame", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ session_id: sessionId, frame_index: fi, image_data_url: dataUrl }),
-      });
-      if (!frameResp.ok) {
-        const errJ = await frameResp.json().catch(() => ({}));
-        throw new Error(errJ.error || `写入第 ${fi} 帧失败`);
-      }
-      if (fi % 15 === 0 || fi === totalFrames - 1) {
+      batchFrames.push(offscreen.toDataURL("image/jpeg", 0.88));
+      if (batchFrames.length >= BATCH_SIZE || fi === totalFrames - 1) {
         setStatus(`正在录制 ${basename}: ${fi + 1} / ${totalFrames} 帧…`);
+        await postJsonWithRetry("/api/record/frames", {
+          session_id: sessionId,
+          start_index: batchStartIdx,
+          frames: batchFrames,
+        }, 4);
+        batchFrames = [];
+        batchStartIdx = fi + 1;
+        await new Promise((r) => setTimeout(r, 0));
       }
     }
 
     setStatus(`正在编码导出 ${basename}.mp4 与 GIF…`);
-    const finishResp = await fetch("/api/record/finish", {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ session_id: sessionId }),
-    });
-    const finishJson = await finishResp.json();
-    if (!finishResp.ok) throw new Error(finishJson.error || "视频编码失败");
+    const finishJson = await postJsonWithRetry("/api/record/finish", { session_id: sessionId }, 3);
     setStatus(`已完成视频录制: ${finishJson.mp4_path}`);
     return finishJson;
   } finally {
@@ -2621,7 +2651,10 @@ window.recordAeroCityReplayVideo = async function recordAeroCityReplayVideo(opts
 byId("replay-play-btn").addEventListener("click", () => toggleReplayPlayback());
 if (byId("replay-record-btn")) {
   byId("replay-record-btn").addEventListener("click", () => {
-    void window.recordAeroCityReplayVideo({ compareAll: byId("replay-compare-all").checked }).catch((err) => {
+    void window.recordAeroCityReplayVideo({
+      compareAll: byId("replay-compare-all").checked,
+      speedMultiplier: Number(byId("replay-speed")?.value || 1),
+    }).catch((err) => {
       setStatus(`录制失败: ${err.message}`, true);
     });
   });

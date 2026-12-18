@@ -7,12 +7,12 @@
 ## 核心功能
 
 - **程序化三维城市生成**
-  - 内置**密集高层网格**、**不规则中层城区**、**紧凑放射低层**、**稀疏低层郊区**四类典型城市形态预设。
+  - 内置**密集高层网格（`dense_highrise_grid`）**、**不规则中高层城区（`irregular_midrise`）**、**紧凑放射中高层（`compact_radial_midrise`）**、**紧凑放射低层（`compact_radial_lowrise`）**、**稀疏低层郊区（`sparse_suburban`）**五类典型城市形态预设。
   - 支持 Manhattan 网格、有机不规则街区、BSP/T 字路、放射与环路四种道路拓扑，并支持自定义城市尺寸、道路间距/宽度、建筑覆盖率、密度、高度分布与尺寸范围。
   - 自动执行边界检查、道路避让、建筑间距碰撞检测与自由空间连通性验证，基于固定随机种子保证场景 100% 可复现。
 - **低空与城市基站参数化配置**
   - 内置低频广域通信（700 MHz）、Sub-6 GHz 低空宏站（3.5 GHz）、4.9 GHz 通感一体实验站、毫米波通感实验站（26 GHz）四类低空预设，以及 3GPP UMa / UMi 街谷校准参考预设。
-  - 支持道路网格、规则屋顶、随机屋顶等站点部署策略，可自由配置站点密度、天线高度、载波频率、带宽、发射功率、下倾角、扇区数量/方位角及 3GPP 天线阵列模型。
+  - 支持基于 **25 轮 Lloyd 松弛近似六边形均匀蜂窝选址**的道路网格布站，以及规则屋顶、随机屋顶等站点部署策略，可自由配置站点密度、天线高度、载波频率、带宽、发射功率、下倾角、扇区数量/方位角及 3GPP 天线阵列模型。
   - 自动记录预设来源、证据等级与参数修改差异（`modified_fields`），便于实验溯源与参数审计。
 - **Sionna RT 离线无线信道地图（可选）**
   - 集成 NVIDIA Sionna RT 射线追踪后端，提供快速（40 m）、平衡（20 m）、精细（10 m）三档计算质量。
@@ -42,6 +42,39 @@
 基于离线三维路径增益张量执行空间三线性插值，实时返回无人机沿途各位置的宽带 RSS、全频复用 SINR、服务扇区切换及连接中断状态：
 
 ![无人机低空轨迹与实时信号演化](docs/assets/uav_trajectory.png)
+
+---
+
+## 基准实验：CommDreamer（会议版结果与 3D 轨迹回放）
+
+基于 **AeroCity-RT** 结合 NVIDIA Sionna RT 射线追踪（3GPP TR 38.901 UMa，4.9 GHz / 100 MHz，8 站/km² × 3 扇区，全频复用同频干扰，巡航高度 50 m），我们在 8 座训练城（360 episodes）上训练无图通信感知世界模型 **CommDreamer**，并在 2 座未见测试城（`irregular_midrise` 与 `compact_radial_midrise`，共 16 条跨城任务）上开展零样本评测：
+
+### 1. 零样本跨城评测结果（会议版）
+
+| 方法 | 成功率 (%) | 碰撞率 (%) | 有效中断率 (%) | 路线 SINR (dB) | 路线中断率 (%) | 平均步数 | 平均回报 |
+| :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
+| **CommDreamer（Proposed）** | **100.0** | **0.0** | **33.1** | 2.72 | 33.1 | **290.7** | **528.49** |
+| Geometry-Only WM | 93.8 | **0.0** | 44.2 | 1.95 | 40.5 | 345.7 | 401.71 |
+| Reactive LiDAR APF | 68.8 | 31.2 | 53.9 | **2.83**† | **33.0**† | 300.1 | 196.71 |
+| Model-Free PPO | 0.0 | **0.0** | 100.0 | —\* | —\* | 750.0 | -291.01 |
+
+> \* 路线 SINR 与路线中断率仅在成功抵达终点的航线上统计；未完成任务在**有效中断率（Eff. Outage）**中计为 100%。  
+> † Reactive LiDAR APF 碰撞率达 31.2%，其路线 SINR/中断率仅统计剩余 68.8% 未碰撞任务。  
+> 相比纯几何世界模型（Geometry-Only WM）与反应式 LiDAR APF，CommDreamer 在实现 **100% 无碰撞到达**的同时，将有效 SINR 中断率分别降低 **25.2%** 与 **38.7%**。
+
+### 2. 闭环三维飞行与空间 SINR 体场回放演示
+
+#### （1）CommDreamer 闭环避障与通信感知飞行动态预览（`irregular_midrise`）
+![CommDreamer 闭环 3D 飞行回放](docs/assets/commdreamer_irregular_midrise_m1.gif)
+
+#### （2）AeroCity-RT 3D 空间 SINR 体场 + 机载 LiDAR 实时回放（高清视频与关键帧）
+- **不规则中高层街谷（`irregular_midrise`）**：[查看/下载高清 MP4 回放视频](docs/assets/aerocity_sinr_replay_irregular_midrise_m1.mp4)
+
+![irregular_midrise 3D SINR 与 LiDAR 回放关键帧](docs/assets/aerocity_sinr_replay_irregular_midrise_m1_keyframes.png)
+
+- **密集高层网格街谷（`dense_highrise_grid`）**：[查看/下载高清 MP4 回放视频](docs/assets/aerocity_sinr_replay_dense_highrise_grid_m0.mp4)
+
+![dense_highrise_grid 3D SINR 与 LiDAR 回放关键帧](docs/assets/aerocity_sinr_replay_dense_highrise_grid_m0_keyframes.png)
 
 ---
 
